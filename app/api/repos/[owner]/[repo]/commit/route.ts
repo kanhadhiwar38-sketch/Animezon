@@ -94,20 +94,26 @@ export async function POST(request: Request, { params }: { params: Promise<{ own
     }
 
     // 2. Create Blobs and Tree
-    const tree = await Promise.all(filesToCommit.map(async (file) => {
-      const { data: blobData } = await octokit.git.createBlob({
-        owner,
-        repo,
-        content: file.content as string,
-        encoding: file.encoding,
-      });
-      return {
-        path: file.path,
-        mode: '100644' as const,
-        type: 'blob' as const,
-        sha: blobData.sha,
-      };
-    }));
+    const tree: any[] = [];
+    const BATCH_SIZE = 10;
+    for (let i = 0; i < filesToCommit.length; i += BATCH_SIZE) {
+      const batch = filesToCommit.slice(i, i + BATCH_SIZE);
+      const batchResults = await Promise.all(batch.map(async (file) => {
+        const { data: blobData } = await octokit.git.createBlob({
+          owner,
+          repo,
+          content: file.content as string,
+          encoding: file.encoding,
+        });
+        return {
+          path: file.path,
+          mode: '100644' as const,
+          type: 'blob' as const,
+          sha: blobData.sha,
+        };
+      }));
+      tree.push(...batchResults);
+    }
 
     // 3. Create Tree
     const { data: treeData } = await octokit.git.createTree({

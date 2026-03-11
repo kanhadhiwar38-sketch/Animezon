@@ -8,6 +8,7 @@ import {
   Search, ChevronRight, Lock, Globe, FileArchive
 } from 'lucide-react';
 import { formatDistanceToNow } from 'date-fns';
+import { v4 as uuidv4 } from 'uuid';
 
 export default function Dashboard() {
   const [user, setUser] = useState<any>(null);
@@ -465,6 +466,7 @@ function FileUpload({ repo, branch, onSuccess, onError }: any) {
   const [files, setFiles] = useState<File[]>([]);
   const [message, setMessage] = useState('');
   const [isUploading, setIsUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -480,38 +482,82 @@ function FileUpload({ repo, branch, onSuccess, onError }: any) {
     }
   };
 
+  const uploadFileInChunks = async (file: File): Promise<string> => {
+    const CHUNK_SIZE = 2 * 1024 * 1024; // 2MB
+    const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+    const uploadId = uuidv4();
+
+    for (let i = 0; i < totalChunks; i++) {
+      const start = i * CHUNK_SIZE;
+      const end = Math.min(start + CHUNK_SIZE, file.size);
+      const chunk = file.slice(start, end);
+
+      const formData = new FormData();
+      formData.append('uploadId', uploadId);
+      formData.append('chunkIndex', i.toString());
+      formData.append('totalChunks', totalChunks.toString());
+      formData.append('chunk', chunk);
+
+      const res = await fetch(`/api/repos/${repo.owner.login}/${repo.name}/upload-chunk`, {
+        method: 'POST',
+        body: formData,
+      });
+
+      if (!res.ok) {
+        const data = await res.json();
+        throw new Error(data.error || 'Chunk upload failed');
+      }
+
+      const data = await res.json();
+      if (i === totalChunks - 1) {
+        return data.sha;
+      }
+    }
+    throw new Error('Upload incomplete');
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (files.length === 0) return;
     
     setIsUploading(true);
-    const formData = new FormData();
-    formData.append('branch', branch);
-    formData.append('message', message || `Add ${files.length} files`);
+    setUploadProgress(0);
     
-    files.forEach(file => {
-      formData.append('files', file);
-      // Use webkitRelativePath if available (for folder uploads), otherwise just name
-      formData.append('paths', file.webkitRelativePath || file.name);
-    });
-
     try {
-      const res = await fetch(`/api/repos/${repo.owner.login}/${repo.name}/commit`, {
+      const uploadedFiles: { path: string, sha: string }[] = [];
+      
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        const sha = await uploadFileInChunks(file);
+        uploadedFiles.push({
+          path: file.webkitRelativePath || file.name,
+          sha
+        });
+        setUploadProgress(Math.round(((i + 1) / files.length) * 100));
+      }
+
+      const res = await fetch(`/api/repos/${repo.owner.login}/${repo.name}/commit-blobs`, {
         method: 'POST',
-        body: formData,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          branch,
+          message: message || `Add ${files.length} files`,
+          files: uploadedFiles
+        }),
       });
       
       if (res.ok) {
         setFiles([]);
         setMessage('');
+        setUploadProgress(0);
         if (fileInputRef.current) fileInputRef.current.value = '';
         onSuccess();
       } else {
         const data = await res.json();
-        onError(data.error || 'Upload failed');
+        onError(data.error || 'Commit failed');
       }
-    } catch (error) {
-      onError('An error occurred during upload');
+    } catch (error: any) {
+      onError(error.message || 'An error occurred during upload');
     } finally {
       setIsUploading(false);
     }
@@ -568,6 +614,18 @@ function FileUpload({ repo, branch, onSuccess, onError }: any) {
         />
       </div>
 
+      {isUploading && uploadProgress > 0 && (
+        <div className="space-y-2">
+          <div className="flex justify-between text-xs text-zinc-400">
+            <span>Uploading...</span>
+            <span>{uploadProgress}%</span>
+          </div>
+          <div className="w-full bg-zinc-800 rounded-full h-2">
+            <div className="bg-emerald-500 h-2 rounded-full transition-all duration-300" style={{ width: `${uploadProgress}%` }}></div>
+          </div>
+        </div>
+      )}
+
       <button 
         type="submit" 
         disabled={isUploading || files.length === 0}
@@ -604,27 +662,50 @@ function ZipUpload({ repo, branch, onSuccess, onError }: any) {
 
   const extractZip = async (file: File) => {
     setIsExtracting(true);
-    const formData = new FormData();
-    formData.append('file', file);
-
+    
     try {
-      const res = await fetch('/api/zip/extract', {
-        method: 'POST',
-        body: formData,
-      });
-      
-      if (res.ok) {
+      const CHUNK_SIZE = 2 * 1024 * 1024; // 2MB
+      const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+      const uploadId = uuidv4();
+
+      let finalData = null;
+
+      for (let i = 0; i < totalChunks; i++) {
+        const start = i * CHUNK_SIZE;
+        const end = Math.min(start + CHUNK_SIZE, file.size);
+        const chunk = file.slice(start, end);
+
+        const formData = new FormData();
+        formData.append('uploadId', uploadId);
+        formData.append('chunkIndex', i.toString());
+        formData.append('totalChunks', totalChunks.toString());
+        formData.append('chunk', chunk);
+
+        const res = await fetch('/api/zip/upload-chunk', {
+          method: 'POST',
+          body: formData,
+        });
+        
+        if (!res.ok) {
+          const data = await res.json();
+          throw new Error(data.error || 'Chunk upload failed');
+        }
+
         const data = await res.json();
-        setZipSessionId(data.sessionId);
-        setExtractedFiles(data.fileTree);
+        if (i === totalChunks - 1) {
+          finalData = data;
+        }
+      }
+
+      if (finalData) {
+        setZipSessionId(finalData.sessionId);
+        setExtractedFiles(finalData.fileTree);
         setExcludedFiles([]);
       } else {
-        const data = await res.json();
-        onError(data.error || 'Extraction failed');
-        setZipFile(null);
+        throw new Error('Extraction failed');
       }
-    } catch (error) {
-      onError('An error occurred during extraction');
+    } catch (error: any) {
+      onError(error.message || 'An error occurred during extraction');
       setZipFile(null);
     } finally {
       setIsExtracting(false);
